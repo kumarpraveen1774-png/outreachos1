@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OutreachOS — AI Cold Email Manager</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  * { font-family: 'DM Sans', sans-serif; box-sizing: border-box; }
+  body { background: #09090b; color: #f4f4f5; margin: 0; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: #18181b; }
+  ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 3px; }
+  textarea, input { font-family: 'DM Sans', sans-serif !important; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin { animation: spin 1s linear infinite; display: inline-block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+  .fade-in { animation: fadeIn 0.3s ease forwards; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ─── GEMINI AI ────────────────────────────────────────────────────────────────
+
+async function generateWithGemini(apiKey, jobPost, clientName, clientEmail) {
+  const name = clientName && clientName.trim() ? clientName.split(" ")[0] : "there";
+
+  const prompt = `You are an expert cold email copywriter for a freelance video editor who applies for YouTube and video editing jobs.
+
+JOB POST:
+${jobPost}
+
+CLIENT NAME: ${clientName || ""}
+CLIENT EMAIL: ${clientEmail || ""}
+
+Write exactly 4 outputs in this format:
+
+SUBJECT:
+[Short compelling subject line, max 10 words, specific to this job]
+
+FIRST_EMAIL:
+[Cold email max 150 words. Start with "Hi ${name},". Be direct, confident, human. Reference specific details from this job post - mention their niche, platform, content type. End with soft CTA. Sign off: [Your Name]]
+
+FOLLOWUP_DAY2:
+[Day 2 follow-up max 80 words. Friendly, not pushy. Reference first email. Sign off: [Your Name]]
+
+FOLLOWUP_DAY5:
+[Final follow-up max 60 words. Polite last attempt. Sign off: [Your Name]]
+
+Rules: Be specific to this exact job post. Sound human not robotic. No fluff. Professional warm tone for international clients. If job mentions shorts/reels/tiktok focus on hooks and retention. If long-form focus on storytelling. If agency focus on reliability and volume.`;
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.85, maxOutputTokens: 1500 }
+      })
+    }
+  );
+
+  if (!res.ok) {
+    const err = await res.json();
+    throw new Error(err.error?.message || "API Error — key check karo");
+  }
+
+  const data = await res.json();
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+
+  const extract = (start, end) => {
+    const re = new RegExp(`${start}:\\s*([\\s\\S]*?)(?=${end}:|$)`, "i");
+    const m = text.match(re);
+    return m ? m[1].trim() : "";
+  };
+
+  return {
+    subject:    extract("SUBJECT", "FIRST_EMAIL"),
+    firstEmail: extract("FIRST_EMAIL", "FOLLOWUP_DAY2"),
+    followUp2:  extract("FOLLOWUP_DAY2", "FOLLOWUP_DAY5"),
+    followUp5:  extract("FOLLOWUP_DAY5", "ZZEND"),
+  };
+}
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+
+const STATUS_OPTIONS = ["Not Sent","Sent","Followed Up 1","Followed Up 2","Replied","Closed"];
+const STATUS_COLORS = {
+  "Not Sent":      { bg:"#27272a", text:"#a1a1aa", dot:"#71717a" },
+  "Sent":          { bg:"#172554", text:"#93c5fd", dot:"#60a5fa" },
+  "Followed Up 1": { bg:"#451a03", text:"#fcd34d", dot:"#f59e0b" },
+  "Followed Up 2": { bg:"#431407", text:"#fdba74", dot:"#f97316" },
+  "Replied":       { bg:"#052e16", text:"#6ee7b7", dot:"#10b981" },
+  "Closed":        { bg:"#450a0a", text:"#fca5a5", dot:"#ef4444" },
+};
+
+function createRow() {
+  return {
+    id: Math.random().toString(36).slice(2),
+    clientEmail:"", clientName:"", jobPost:"",
+    firstEmail:"", subject:"", followUp2:"", followUp5:"",
+    status:"Not Sent",
+    dateAdded: new Date().toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"}),
+    generating:false, error:""
+  };
+}
+
+// ─── SMALL COMPONENTS ─────────────────────────────────────────────────────────
+
+function CopyBtn({ text }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button onClick={()=>{ if(!text) return; navigator.clipboard.writeText(text).then(()=>{ setCopied(true); setTimeout(()=>setCopied(false),1800); }); }}
+      style={{
+        display:"inline-flex",alignItems:"center",gap:4,padding:"3px 8px",
+        borderRadius:6,fontSize:11,fontWeight:500,cursor:text?"pointer":"default",
+        background:copied?"rgba(16,185,129,0.15)":"rgba(63,63,70,0.5)",
+        color:copied?"#6ee7b7":"#71717a",
+        border:`1px solid ${copied?"rgba(16,185,129,0.4)":"rgba(63,63,70,0.5)"}`,
+        transition:"all 0.2s"
+      }}>
+      {copied ? "✓ Copied" : "⎘ Copy"}
+    </button>
+  );
+}
+
+function AutoTA({ value, onChange, placeholder, rows=3 }) {
+  const ref = useRef(null);
+  return (
+    <textarea ref={ref} value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} rows={1}
+      style={{width:"100%",background:"transparent",color:"#e4e4e7",fontSize:12,lineHeight:1.7,
+        resize:"none",outline:"none",border:"none",padding:"2px 4px",height:38,maxHeight:38,overflow:"hidden",whiteSpace:"nowrap"}} />
+  );
+}
+
+function StatusDD({ value, onChange }) {
+  const [open,setOpen]=useState(false);
+  const ref=useRef(null);
+  const c=STATUS_COLORS[value]||STATUS_COLORS["Not Sent"];
+  useEffect(()=>{
+    const h=e=>{if(ref.current&&!ref.current.contains(e.target))setOpen(false);};
+    document.addEventListener("mousedown",h);
+    return()=>document.removeEventListener("mousedown",h);
+  },[]);
+  return (
+    <div ref={ref} style={{position:"relative"}}>
+      <button onClick={()=>setOpen(!open)} style={{
+        display:"inline-flex",alignItems:"center",gap:6,padding:"5px 10px",
+        borderRadius:20,fontSize:11,fontWeight:600,cursor:"pointer",
+        background:c.bg,color:c.text,border:"none",whiteSpace:"nowrap"
+      }}>
+        <span style={{width:6,height:6,borderRadius:"50%",background:c.dot,flexShrink:0}}/>
+        {value} ▾
+      </button>
+      {open&&(
+        <div style={{position:"absolute",zIndex:999,top:"100%",marginTop:4,left:0,
+          background:"#18181b",border:"1px solid #3f3f46",borderRadius:12,
+          overflow:"hidden",minWidth:160,boxShadow:"0 20px 40px rgba(0,0,0,0.6)"}}>
+          {STATUS_OPTIONS.map(opt=>{
+            const sc=STATUS_COLORS[opt];
+            return (
+              <button key={opt} onClick={()=>{onChange(opt);setOpen(false);}} style={{
+                display:"flex",alignItems:"center",gap:8,width:"100%",padding:"8px 12px",
+                fontSize:12,fontWeight:500,cursor:"pointer",border:"none",
+                background:value===opt?"#27272a":"transparent",color:sc.text,textAlign:"left"
+              }}>
+                <span style={{width:6,height:6,borderRadius:"50%",background:sc.dot,flexShrink:0}}/>
+                {opt}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── ROW ─────────────────────────────────────────────────────────────────────
+
+function Row({ row, index, onUpdate, onDelete, apiKey }) {
+  const upd = f => v => onUpdate(row.id, f, v);
+
+  const generate = async () => {
+    if (!row.jobPost.trim()) return;
+    if (!apiKey.trim()) { onUpdate(row.id,"error","⚠️ Pehle API key save karo!"); return; }
+    onUpdate(row.id,"__batch__",{generating:true,error:""});
+    try {
+      const r = await generateWithGemini(apiKey, row.jobPost, row.clientName, row.clientEmail);
+      onUpdate(row.id,"__batch__",{...r,generating:false,error:""});
+    } catch(e) {
+      onUpdate(row.id,"__batch__",{generating:false,error:"❌ "+( e.message||"Error. API key check karo.")});
+    }
+  };
+
+  const td = { padding:"10px 12px", borderBottom:"1px solid #1c1c1f", verticalAlign:"top" };
+
+  return (
+    <tr onMouseEnter={e=>e.currentTarget.style.background="rgba(255,255,255,0.015)"}
+        onMouseLeave={e=>e.currentTarget.style.background="transparent"}
+        style={{transition:"background 0.15s"}}>
+
+      <td style={{...td,textAlign:"center",color:"#3f3f46",fontSize:11,width:36}}>
+        {String(index+1).padStart(2,"0")}
+      </td>
+
+      <td style={{...td,minWidth:160}}>
+        <input value={row.clientEmail} onChange={e=>upd("clientEmail")(e.target.value)}
+          placeholder="client@email.com"
+          style={{width:"100%",background:"transparent",color:"#e4e4e7",fontSize:12,outline:"none",border:"none",padding:"2px 4px"}}/>
+      </td>
+
+      <td style={{...td,minWidth:140}}>
+        <input value={row.clientName} onChange={e=>upd("clientName")(e.target.value)}
+          placeholder="Name / Company"
+          style={{width:"100%",background:"transparent",color:"#e4e4e7",fontSize:12,outline:"none",border:"none",padding:"2px 4px"}}/>
+      </td>
+
+      <td style={{...td,minWidth:220,maxWidth:220}}>
+        <AutoTA value={row.jobPost} onChange={upd("jobPost")} placeholder="Paste job post here…" rows={1} style={{maxHeight:38,overflow:"hidden",whiteSpace:"nowrap",textOverflow:"ellipsis",display:"block"}}/>
+        <div style={{marginTop:6,display:"flex",flexDirection:"column",gap:4}}>
+          <button onClick={generate} disabled={!row.jobPost.trim()||row.generating} style={{
+            display:"inline-flex",alignItems:"center",gap:6,padding:"6px 14px",
+            borderRadius:8,background:row.generating?"#3730a3":"#4f46e5",
+            color:"white",border:"none",fontSize:12,fontWeight:600,
+            cursor:row.jobPost.trim()&&!row.generating?"pointer":"not-allowed",
+            opacity:!row.jobPost.trim()?0.4:1,transition:"all 0.2s",
+            boxShadow:"0 4px 12px rgba(79,70,229,0.3)"
+          }}>
+            {row.generating?<><span className="spin">↻</span> AI Likh Raha Hai…</>:<>✨ Generate All</>}
+          </button>
+          {row.error&&<span style={{fontSize:11,color:"#f87171"}}>{row.error}</span>}
+        </div>
+      </td>
+
+      <td style={{...td,minWidth:200}}>
+        <AutoTA value={row.subject} onChange={upd("subject")} placeholder="Subject line…" rows={2}/>
+        {row.subject&&<CopyBtn text={row.subject}/>}
+      </td>
+
+      <td style={{...td,minWidth:260}}>
+        <AutoTA value={row.firstEmail} onChange={upd("firstEmail")} placeholder="AI personalized email yahaan aayegi…" rows={5}/>
+        {row.firstEmail&&<CopyBtn text={row.firstEmail}/>}
+      </td>
+
+      <td style={{...td,minWidth:220}}>
+        <AutoTA value={row.followUp2} onChange={upd("followUp2")} placeholder="Day 2 follow-up…" rows={4}/>
+        {row.followUp2&&<CopyBtn text={row.followUp2}/>}
+      </td>
+
+      <td style={{...td,minWidth:220}}>
+        <AutoTA value={row.followUp5} onChange={upd("followUp5")} placeholder="Day 5 follow-up…" rows={4}/>
+        {row.followUp5&&<CopyBtn text={row.followUp5}/>}
+      </td>
+
+      <td style={{...td,minWidth:150}}>
+        <StatusDD value={row.status} onChange={upd("status")}/>
+      </td>
+
+      <td style={{...td,minWidth:90,fontSize:11,color:"#52525b",whiteSpace:"nowrap"}}>
+        {row.dateAdded}
+      </td>
+
+      <td style={{...td,width:36}}>
+        <button onClick={()=>onDelete(row.id)} style={{
+          padding:5,borderRadius:6,border:"none",background:"transparent",
+          color:"#3f3f46",cursor:"pointer",fontSize:13,transition:"all 0.2s"
+        }}
+          onMouseEnter={e=>{e.target.style.color="#ef4444";e.target.style.background="rgba(239,68,68,0.1)"}}
+          onMouseLeave={e=>{e.target.style.color="#3f3f46";e.target.style.background="transparent"}}>
+          🗑
+        </button>
+      </td>
+    </tr>
+  );
+}
+
+// ─── APP ──────────────────────────────────────────────────────────────────────
+
+function App() {
+  const [rows,setRows] = useState(()=>{
+    try{const s=localStorage.getItem("outreachos_v4");return s?JSON.parse(s):[createRow()];}catch{return[createRow()];}
+  });
+  const [apiKey,setApiKey] = useState(()=>localStorage.getItem("outreachos_key")||"");
+  const [apiInput,setApiInput] = useState("");
+  const [showApi,setShowApi] = useState(false);
+  const [saved,setSaved] = useState(false);
+  const [search,setSearch] = useState("");
+  const [filterStatus,setFilterStatus] = useState("All");
+
+  useEffect(()=>{try{localStorage.setItem("outreachos_v4",JSON.stringify(rows));}catch{};},[rows]);
+
+  const saveKey = () => {
+    const key = apiInput.trim();
+    if(!key) return;
+    localStorage.setItem("outreachos_key",key);
+    setApiKey(key);
+    setApiInput("");
+    setShowApi(false);
+    setSaved(true);
+    setTimeout(()=>setSaved(false),2500);
+  };
+
+  const addRow = ()=>setRows(p=>[...p,createRow()]);
+
+  const updateRow = useCallback((id,field,value)=>{
+    setRows(p=>p.map(r=>{
+      if(r.id!==id)return r;
+      if(field==="__batch__")return{...r,...value};
+      return{...r,[field]:value};
+    }));
+  },[]);
+
+  const deleteRow = useCallback((id)=>setRows(p=>p.filter(r=>r.id!==id)),[]);
+
+  const filtered = rows.filter(r=>{
+    const s=search.toLowerCase();
+    const ms=!search||r.clientEmail.toLowerCase().includes(s)||r.clientName.toLowerCase().includes(s)||r.jobPost.toLowerCase().includes(s);
+    const mf=filterStatus==="All"||r.status===filterStatus;
+    return ms&&mf;
+  });
+
+  const stats={
+    total:rows.length,
+    sent:rows.filter(r=>r.status==="Sent").length,
+    replied:rows.filter(r=>r.status==="Replied").length,
+    fu:rows.filter(r=>r.status==="Followed Up 1"||r.status==="Followed Up 2").length,
+  };
+
+  const th={padding:"10px 12px",textAlign:"left",fontSize:10,fontWeight:700,
+    color:"#52525b",textTransform:"uppercase",letterSpacing:"0.1em",
+    background:"#0f0f11",borderBottom:"1px solid #1c1c1f",whiteSpace:"nowrap"};
+
+  return (
+    <div style={{minHeight:"100vh",background:"#09090b"}}>
+
+      {/* HEADER */}
+      <div style={{borderBottom:"1px solid #1c1c1f",background:"rgba(9,9,11,0.97)",position:"sticky",top:0,zIndex:100,backdropFilter:"blur(20px)"}}>
+        <div style={{padding:"14px 20px",display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10}}>
+
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <div style={{width:34,height:34,borderRadius:10,background:"linear-gradient(135deg,#4f46e5,#7c3aed)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,boxShadow:"0 4px 14px rgba(79,70,229,0.45)"}}>🎬</div>
+            <div>
+              <div style={{fontWeight:700,fontSize:15,color:"#f4f4f5"}}>OutreachOS</div>
+              <div style={{fontSize:11,color:"#52525b"}}>Gemini AI • Cold Email Manager</div>
+            </div>
+          </div>
+
+          <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+            {[{l:"Total",v:stats.total,c:"#e4e4e7"},{l:"Sent",v:stats.sent,c:"#60a5fa"},{l:"Follow-ups",v:stats.fu,c:"#f59e0b"},{l:"Replied",v:stats.replied,c:"#10b981"}].map(s=>(
+              <div key={s.l} style={{display:"flex",alignItems:"center",gap:5,background:"#18181b",border:"1px solid #27272a",borderRadius:8,padding:"4px 10px"}}>
+                <span style={{fontWeight:700,fontSize:14,color:s.c}}>{s.v}</span>
+                <span style={{fontSize:11,color:"#52525b"}}>{s.l}</span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{display:"flex",gap:8,alignItems:"center"}}>
+            {saved&&<span style={{fontSize:12,color:"#4ade80"}}>✓ API Key Saved!</span>}
+            <button onClick={()=>setShowApi(!showApi)} style={{
+              display:"inline-flex",alignItems:"center",gap:6,padding:"7px 14px",
+              borderRadius:8,border:"1px solid",cursor:"pointer",fontSize:12,fontWeight:600,
+              borderColor:apiKey?"#16a34a":"#dc2626",
+              background:apiKey?"rgba(22,163,74,0.1)":"rgba(220,38,38,0.1)",
+              color:apiKey?"#4ade80":"#f87171"
+            }}>
+              {apiKey?"✓ AI Ready":"⚠️ API Key Daalo"}
+            </button>
+            <button onClick={addRow} style={{
+              display:"inline-flex",alignItems:"center",gap:6,padding:"7px 16px",
+              borderRadius:8,background:"#4f46e5",color:"white",border:"none",
+              fontSize:13,fontWeight:600,cursor:"pointer",
+              boxShadow:"0 4px 12px rgba(79,70,229,0.35)"
+            }}>+ Add Row</button>
+          </div>
+        </div>
+
+        {/* API KEY PANEL */}
+        {showApi&&(
+          <div className="fade-in" style={{padding:"0 20px 14px",borderTop:"1px solid #1c1c1f"}}>
+            <div style={{background:"#111113",border:"1px solid #27272a",borderRadius:12,padding:14,maxWidth:580,marginTop:10}}>
+              <div style={{fontSize:12,color:"#a1a1aa",marginBottom:8}}>
+                🔑 <strong style={{color:"#e4e4e7"}}>Gemini API Key</strong>
+                <span style={{color:"#52525b"}}> — sirf tumhare browser mein save hogi, 100% private 🔒</span>
+              </div>
+              <div style={{display:"flex",gap:8}}>
+                <input type="password" value={apiInput} onChange={e=>setApiInput(e.target.value)}
+                  onKeyDown={e=>e.key==="Enter"&&saveKey()}
+                  placeholder="AIzaSy... (nai key paste karo)"
+                  style={{flex:1,background:"#18181b",border:"1px solid #3f3f46",borderRadius:8,
+                    padding:"8px 12px",fontSize:13,color:"#e4e4e7",outline:"none"}}/>
+                <button onClick={saveKey} style={{
+                  padding:"8px 18px",borderRadius:8,background:"#4f46e5",color:"white",
+                  border:"none",fontSize:13,fontWeight:600,cursor:"pointer"
+                }}>Save</button>
+              </div>
+              <div style={{fontSize:11,color:"#52525b",marginTop:8}}>
+                Free API key: <a href="https://aistudio.google.com" target="_blank" rel="noreferrer" style={{color:"#818cf8"}}>aistudio.google.com</a> → Get API Key → Create API Key
+              </div>
+              {apiKey&&<div style={{fontSize:11,color:"#16a34a",marginTop:6}}>✓ API key already saved hai. Nai dalni ho tabhi daalo.</div>}
+            </div>
+          </div>
+        )}
+
+        {/* SEARCH + FILTER */}
+        <div style={{padding:"0 20px 12px",display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+          <div style={{position:"relative",flex:1,minWidth:200,maxWidth:300}}>
+            <span style={{position:"absolute",left:10,top:"50%",transform:"translateY(-50%)",color:"#52525b"}}>🔍</span>
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search clients, job posts…"
+              style={{width:"100%",background:"#18181b",border:"1px solid #27272a",borderRadius:8,
+                padding:"6px 10px 6px 30px",fontSize:12,color:"#e4e4e7",outline:"none"}}/>
+          </div>
+          <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
+            {["All",...STATUS_OPTIONS].map(opt=>{
+              const active=filterStatus===opt;
+              const c=opt!=="All"?STATUS_COLORS[opt]:null;
+              return(
+                <button key={opt} onClick={()=>setFilterStatus(opt)} style={{
+                  padding:"4px 10px",borderRadius:6,fontSize:11,fontWeight:500,cursor:"pointer",
+                  border:active?"none":"1px solid #1c1c1f",
+                  background:active?(opt==="All"?"#f4f4f5":c.bg):"transparent",
+                  color:active?(opt==="All"?"#09090b":c.text):"#52525b",
+                  transition:"all 0.2s"
+                }}>{opt}</button>
+              );
+            })}
+          </div>
+          <span style={{fontSize:11,color:"#3f3f46",marginLeft:"auto"}}>
+            {filtered.length}/{rows.length} <span style={{color:"#16a34a",marginLeft:4}}>● Auto-saved</span>
+          </span>
+        </div>
+      </div>
+
+      {/* TABLE */}
+      <div style={{overflowX:"auto"}}>
+        <table style={{width:"100%",borderCollapse:"collapse"}}>
+          <thead>
+            <tr>
+              {["#","Client Email","Client Name","Job Post + Generate","Subject Line","First Email","Follow-up Day 2","Follow-up Day 5","Status","Date",""].map(h=>(
+                <th key={h} style={th}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.length===0?(
+              <tr><td colSpan={11} style={{padding:"60px 20px",textAlign:"center",color:"#3f3f46",fontSize:13}}>
+                {search||filterStatus!=="All"?"Koi row nahi mili.":'Koi row nahi. "+ Add Row" click karo!'}
+              </td></tr>
+            ):(
+              filtered.map(row=>(
+                <Row key={row.id} row={row} index={rows.indexOf(row)}
+                  onUpdate={updateRow} onDelete={deleteRow} apiKey={apiKey}/>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* FOOTER */}
+      <div style={{borderTop:"1px solid #1c1c1f",padding:"12px 20px",display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:40}}>
+        <span style={{fontSize:11,color:"#3f3f46"}}>OutreachOS v2 — Gemini AI ✨ Free Forever — Data auto-saved in browser</span>
+        <button onClick={()=>{if(window.confirm("Saari rows delete karein? Yeh undo nahi hoga!"))setRows([createRow()]);}}
+          style={{fontSize:11,color:"#7f1d1d",background:"transparent",border:"none",cursor:"pointer"}}>
+          Clear All
+        </button>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
